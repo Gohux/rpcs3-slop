@@ -160,6 +160,27 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	llvm::MDNode* m_md_spu_memory_domain{};
 	llvm::MDNode* m_md_spu_context_domain{};
 
+	// Cell SPU software-directed branch hints (HBRA/HBRR: branch_pc -> hinted_target_pc)
+	// Based on IBM Cell BE Architecture v1.02 / Gschwind et al., IEEE Micro 2006
+	std::unordered_map<u32, u32> m_branch_hints;
+
+	llvm::MDNode* get_branch_weight_hint(u32 branch_pc, u32 taken_target) const
+	{
+		if (const auto it = m_branch_hints.find(branch_pc); it != m_branch_hints.end())
+		{
+			if (it->second == taken_target)
+			{
+				return m_md_likely;
+			}
+			if (it->second == ((branch_pc + 4) & 0x3fffc))
+			{
+				return m_md_unlikely;
+			}
+		}
+
+		return nullptr;
+	}
+
 	struct block_info
 	{
 		// Pointer to the analyser
@@ -470,6 +491,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		m_block = nullptr;
 		m_finfo = nullptr;
 		m_blocks.clear();
+		m_branch_hints.clear();
 		m_block_queue.clear();
 		init_function_args(func);
 	}
@@ -4216,6 +4238,7 @@ public:
 
 		// Clear context (TODO)
 		m_blocks.clear();
+		m_branch_hints.clear();
 		m_block_queue.clear();
 		m_functions.clear();
 		m_function_queue.clear();
@@ -7965,27 +7988,52 @@ public:
 			// Adjusted shuffle mask
 			v128 smask = ~mask & v128::from8p(op.ra == op.rb ? 0xf : 0x1f);
 
-			// Blend mask for encoded constants
+			// Blend mask for encoded constants & single-source detection (avoids 2-source shuffle overhead on AVX2/NEON)
 			v128 bmask{};
+			bool uses_a = false;
+			bool uses_b = false;
 
 			for (u32 i = 0; i < 16; i++)
 			{
 				if (mask._bytes[i] >= 0xe0)
+				{
 					bmask._bytes[i] = 0x80;
+				}
 				else if (mask._bytes[i] >= 0xc0)
+				{
 					bmask._bytes[i] = 0xff;
+				}
+				else if (mask._bytes[i] < 0x80)
+				{
+					if ((mask._bytes[i] & 0x10) == 0)
+						uses_a = true;
+					else
+						uses_b = true;
+				}
 			}
 
 			const auto a = get_vr<u8[16]>(op.ra);
 			const auto b = get_vr<u8[16]>(op.rb);
-			const auto c = make_const_vector(smask, get_type<u8[16]>());
 			const auto d = make_const_vector(bmask, get_type<u8[16]>());
 
 			llvm::Value* r = d;
 
 			if ((~mask._u64[0] | ~mask._u64[1]) & 0x8080808080808080) [[likely]]
 			{
-				r = m_ir->CreateShuffleVector(b.value, op.ra == op.rb ? b.value : a.value, m_ir->CreateZExt(c, get_type<u32[16]>()));
+				const bool single_source = (op.ra == op.rb) || (uses_a != uses_b);
+				if (single_source)
+				{
+					// Single-source constant shuffle: lowers to 1x VPSHUFB on AVX2 / 1x TBL on ARM64
+					const v128 smask_single = smask & v128::from8p(0xf);
+					llvm::Value* src = (uses_a && !uses_b) ? a.value : b.value;
+					const auto c_single = make_const_vector(smask_single, get_type<u8[16]>());
+					r = m_ir->CreateShuffleVector(src, llvm::PoisonValue::get(src->getType()), m_ir->CreateZExt(c_single, get_type<u32[16]>()));
+				}
+				else
+				{
+					const auto c = make_const_vector(smask, get_type<u8[16]>());
+					r = m_ir->CreateShuffleVector(b.value, a.value, m_ir->CreateZExt(c, get_type<u32[16]>()));
+				}
 
 				if ((mask._u64[0] | mask._u64[1]) & 0x8080808080808080)
 				{
@@ -10060,17 +10108,23 @@ public:
 
 	void HBR([[maybe_unused]] spu_opcode_t op) //
 	{
-		// TODO: use the hint.
+		// Indirect register branch hint (target is dynamic in ra)
 	}
 
-	void HBRA([[maybe_unused]] spu_opcode_t op) //
+	void HBRA(spu_opcode_t op) //
 	{
-		// TODO: use the hint.
+		// Record Cell SPU static branch hint: branch at (m_pos + ro*4) predicted to jump to absolute target (i16*4)
+		const u32 branch_pc = spu_branch_target(m_pos, (op.r0h << 7) | op.rt);
+		const u32 target_pc = spu_branch_target(0, op.i16);
+		m_branch_hints[branch_pc] = target_pc;
 	}
 
-	void HBRR([[maybe_unused]] spu_opcode_t op) //
+	void HBRR(spu_opcode_t op) //
 	{
-		// TODO: use the hint.
+		// Record Cell SPU static branch hint: branch at (m_pos + ro*4) predicted to jump to relative target (m_pos + i16*4)
+		const u32 branch_pc = spu_branch_target(m_pos, (op.r0h << 7) | op.rt);
+		const u32 target_pc = spu_branch_target(m_pos, op.i16);
+		m_branch_hints[branch_pc] = target_pc;
 	}
 
 	// TODO
@@ -10577,7 +10631,7 @@ public:
 			{
 				m_block->block_end = m_ir->GetInsertBlock();
 				const auto cond = eval(extract(bitcast<u32[4]>(as), 0) == 0);
-				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 				return;
 			}
 		}
@@ -10593,7 +10647,7 @@ public:
 				const auto a = extract(bitcast<u64[2]>(as), 0);
 				const auto b = extract(bitcast<u64[2]>(as), 1);
 				const auto cond = eval((a | b) == 0);
-				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 				return;
 			}
 		}
@@ -10612,7 +10666,7 @@ public:
 					m_block->block_end = m_ir->GetInsertBlock();
 					const auto a = get_vr<s8[16]>(op.rt);
 					const auto cond = eval(bitcast<s16>(trunc<bool[16]>(a)) >= 0);
-					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 					return true;
 				}
 			}
@@ -10628,7 +10682,7 @@ public:
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
 			const auto cond = eval(extract(get_vr(op.rt), 3) == 0);
-			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 		}
 	}
 
@@ -10655,7 +10709,7 @@ public:
 			{
 				m_block->block_end = m_ir->GetInsertBlock();
 				const auto cond = eval(extract(bitcast<u32[4]>(as), 0) != 0);
-				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 				return;
 			}
 		}
@@ -10671,7 +10725,7 @@ public:
 				const auto a = extract(bitcast<u64[2]>(as), 0);
 				const auto b = extract(bitcast<u64[2]>(as), 1);
 				const auto cond = eval((a | b) != 0);
-				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+				m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 				return;
 			}
 		}
@@ -10689,7 +10743,7 @@ public:
 					m_block->block_end = m_ir->GetInsertBlock();
 					const auto a = get_vr<s8[16]>(op.rt);
 					const auto cond = eval(bitcast<s16>(trunc<bool[16]>(a)) < 0);
-					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 					return true;
 				}
 			}
@@ -10705,7 +10759,7 @@ public:
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
 			const auto cond = eval(extract(get_vr(op.rt), 3) != 0);
-			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 		}
 	}
 
@@ -10735,7 +10789,7 @@ public:
 					m_block->block_end = m_ir->GetInsertBlock();
 					const auto a = get_vr<s8[16]>(op.rt);
 					const auto cond = eval((bitcast<s16>(trunc<bool[16]>(a)) & 0x3000) == 0);
-					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 					return true;
 				}
 			}
@@ -10751,7 +10805,7 @@ public:
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
 			const auto cond = eval(extract(get_vr<u16[8]>(op.rt), 6) == 0);
-			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 		}
 	}
 
@@ -10781,7 +10835,7 @@ public:
 					m_block->block_end = m_ir->GetInsertBlock();
 					const auto a = get_vr<s8[16]>(op.rt);
 					const auto cond = eval((bitcast<s16>(trunc<bool[16]>(a)) & 0x3000) != 0);
-					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+					m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 					return true;
 				}
 			}
@@ -10797,7 +10851,7 @@ public:
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
 			const auto cond = eval(extract(get_vr<u16[8]>(op.rt), 6) != 0);
-			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4));
+			m_ir->CreateCondBr(cond.value, add_block(target), add_block(m_pos + 4), get_branch_weight_hint(m_pos, target));
 		}
 	}
 

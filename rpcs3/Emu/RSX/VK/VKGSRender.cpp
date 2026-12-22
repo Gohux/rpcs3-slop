@@ -262,6 +262,7 @@ namespace vk
 		u8 num_draw_buffers,
 		u8 num_rasterization_samples,
 		bool depth_bounds_support,
+		bool extended_dynamic_state_support,
 		bool force_disable_blending,
 		bool force_depth_clamp)
 	{
@@ -278,7 +279,10 @@ namespace vk
 
 		// Rasterizer state
 		properties.state.set_attachment_count(num_draw_buffers);
-		properties.state.set_front_face(vk::get_front_face(raster.front_face_mode));
+		if (!extended_dynamic_state_support)
+		{
+			properties.state.set_front_face(vk::get_front_face(raster.front_face_mode));
+		}
 		if (!force_depth_clamp) [[ likely ]]
 		{
 			properties.state.enable_depth_clamp(depth_stencil.depth_clamp_enabled || !depth_stencil.depth_clip_enabled);
@@ -291,16 +295,19 @@ namespace vk
 		properties.state.enable_depth_bias(true);
 		properties.state.enable_depth_bounds_test(depth_bounds_support);
 
-		if (depth_stencil.depth_test_enabled)
+		if (!extended_dynamic_state_support)
 		{
-			//NOTE: Like stencil, depth write is meaningless without depth test
-			properties.state.set_depth_mask(depth_stencil.depth_write_enabled);
-			properties.state.enable_depth_test(vk::get_compare_func(depth_stencil.depth_func));
-		}
+			if (depth_stencil.depth_test_enabled)
+			{
+				//NOTE: Like stencil, depth write is meaningless without depth test
+				properties.state.set_depth_mask(depth_stencil.depth_write_enabled);
+				properties.state.enable_depth_test(vk::get_compare_func(depth_stencil.depth_func));
+			}
 
-		if (raster.cull_face_enabled)
-		{
-			properties.state.enable_cull_face(vk::get_cull_face(raster.cull_face_mode));
+			if (raster.cull_face_enabled)
+			{
+				properties.state.enable_cull_face(vk::get_cull_face(raster.cull_face_mode));
+			}
 		}
 
 		for (uint index = 0; index < num_draw_buffers; ++index)
@@ -1941,6 +1948,7 @@ bool VKGSRender::load_program()
 			static_cast<u8>(m_draw_buffers.size()),
 			u8((m_current_renderpass_key >> 16) & 0xF),
 			m_device->get_depth_bounds_support(),
+			m_device->get_extended_dynamic_state_support(),
 			!!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING),
 			!!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE)
 		);

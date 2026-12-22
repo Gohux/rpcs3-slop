@@ -9,6 +9,8 @@
 #include "Emu/system_config.h"
 #include "Thread.h"
 #include "Utilities/JIT.h"
+#include <algorithm>
+#include <bit>
 #include <cfenv>
 
 #ifdef ARCH_ARM64
@@ -3591,10 +3593,235 @@ void thread_ctrl::silent_exit() noexcept
 	std::abort();
 }
 
+namespace
+{
+	struct dynamic_topology_masks
+	{
+		bool valid = false;
+		u64 ppu_mask = 0;
+		u64 spu_mask = 0;
+		u64 rsx_mask = 0;
+	};
+
+	dynamic_topology_masks g_dynamic_topology{};
+
+	// Extract up to 'count' lowest set bits from 'mask'
+	u64 take_lowest_bits(u64& mask, u32 count)
+	{
+		u64 out = 0;
+		for (u32 i = 0; i < count && mask; ++i)
+		{
+			const u64 bit = mask & (~mask + 1);
+			out |= bit;
+			mask &= ~bit;
+		}
+		return out;
+	}
+
+#ifdef __linux__
+	u64 parse_linux_cpulist(const std::string& path)
+	{
+		u64 mask = 0;
+		if (FILE* f = std::fopen(path.c_str(), "r"))
+		{
+			char buf[256]{};
+			if (std::fgets(buf, sizeof(buf), f))
+			{
+				const char* p = buf;
+				while (*p)
+				{
+					while (*p && (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r')) ++p;
+					if (!*p) break;
+					char* end = nullptr;
+					const unsigned long start = std::strtoul(p, &end, 10);
+					unsigned long stop = start;
+					if (end && *end == '-')
+					{
+						stop = std::strtoul(end + 1, &end, 10);
+					}
+					for (unsigned long cpu = start; cpu <= stop && cpu < 64; ++cpu)
+					{
+						mask |= (1ull << cpu);
+					}
+					p = end ? end : p + 1;
+				}
+			}
+			std::fclose(f);
+		}
+		return mask;
+	}
+#endif
+
+	// Dynamically discover L3 cache domains (CCX/CCD) and physical (non-SMT, P-core) masks
+	void build_dynamic_topology_masks(u64 all_cores_mask)
+	{
+		std::vector<u64> l3_domains;
+		u64 physical_cores_mask = 0;
+		u64 p_core_mask = 0;
+		u8 max_efficiency_class = 0;
+
+#ifdef _WIN32
+		auto query_info = [](LOGICAL_PROCESSOR_RELATIONSHIP rel, std::vector<u8>& buf) -> bool
+		{
+			DWORD size = 0;
+			if (GetLogicalProcessorInformationEx(rel, nullptr, &size) || GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0)
+			{
+				return false;
+			}
+			buf.resize(size);
+			return GetLogicalProcessorInformationEx(rel, reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data()), &size) != FALSE;
+		};
+
+		std::vector<u8> core_buf;
+		if (query_info(RelationProcessorCore, core_buf))
+		{
+			// First pass: find highest EfficiencyClass (distinguishes P-cores vs E-cores on hybrid CPUs)
+			auto ptr = reinterpret_cast<uptr>(core_buf.data());
+			const uptr end = ptr + core_buf.size();
+			while (ptr < end)
+			{
+				auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(ptr);
+				if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0 && info->Processor.GroupMask[0].Group == 0)
+				{
+					max_efficiency_class = std::max<u8>(max_efficiency_class, info->Processor.EfficiencyClass);
+				}
+				ptr += info->Size;
+			}
+
+			// Second pass: pick one logical thread (lowest bit) per physical core to avoid SMT contention
+			ptr = reinterpret_cast<uptr>(core_buf.data());
+			while (ptr < end)
+			{
+				auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(ptr);
+				if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0 && info->Processor.GroupMask[0].Group == 0)
+				{
+					const u64 core_mask = static_cast<u64>(info->Processor.GroupMask[0].Mask) & all_cores_mask;
+					if (core_mask)
+					{
+						const u64 primary_thread = core_mask & (~core_mask + 1);
+						physical_cores_mask |= primary_thread;
+						if (info->Processor.EfficiencyClass == max_efficiency_class)
+						{
+							p_core_mask |= primary_thread;
+						}
+					}
+				}
+				ptr += info->Size;
+			}
+		}
+
+		std::vector<u8> cache_buf;
+		if (query_info(RelationCache, cache_buf))
+		{
+			auto ptr = reinterpret_cast<uptr>(cache_buf.data());
+			const uptr end = ptr + cache_buf.size();
+			while (ptr < end)
+			{
+				auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(ptr);
+				if (info->Relationship == RelationCache && info->Cache.Level == 3 && info->Cache.GroupMask.Group == 0)
+				{
+					const u64 domain_mask = static_cast<u64>(info->Cache.GroupMask.Mask) & all_cores_mask;
+					if (domain_mask && std::find(l3_domains.begin(), l3_domains.end(), domain_mask) == l3_domains.end())
+					{
+						l3_domains.push_back(domain_mask);
+					}
+				}
+				ptr += info->Size;
+			}
+		}
+#elif defined(__linux__)
+		const u32 thread_count = std::min<u32>(utils::get_thread_count(), 64);
+		for (u32 cpu = 0; cpu < thread_count; ++cpu)
+		{
+			if (!(all_cores_mask & (1ull << cpu)))
+			{
+				continue;
+			}
+			const u64 siblings = parse_linux_cpulist("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list") & all_cores_mask;
+			if (siblings)
+			{
+				physical_cores_mask |= (siblings & (~siblings + 1));
+			}
+			const u64 l3 = parse_linux_cpulist("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list") & all_cores_mask;
+			if (l3 && std::find(l3_domains.begin(), l3_domains.end(), l3) == l3_domains.end())
+			{
+				l3_domains.push_back(l3);
+			}
+		}
+		p_core_mask = physical_cores_mask;
+#endif
+
+		const u64 preferred_phys = p_core_mask ? p_core_mask : physical_cores_mask;
+		if (!preferred_phys)
+		{
+			return;
+		}
+
+		// Multi-CCD / Multi-L3 topology (e.g., Ryzen 9 5900X: 2x 6-core CCDs; 7950X/9950X: 2x 8-core CCDs)
+		if (l3_domains.size() >= 2)
+		{
+			// Pick the best L3 domain for the 6 PS3 SPUs (prefer >= 6 physical cores and non-zero CCD to isolate from OS core 0)
+			usz spu_domain_idx = 0;
+			u32 best_spu_cores = 0;
+			for (usz i = 0; i < l3_domains.size(); ++i)
+			{
+				const u32 phys_count = static_cast<u32>(std::popcount(l3_domains[i] & preferred_phys));
+				if (phys_count > best_spu_cores || (phys_count == best_spu_cores && i > 0))
+				{
+					best_spu_cores = phys_count;
+					spu_domain_idx = i;
+				}
+			}
+
+			if (best_spu_cores >= 6)
+			{
+				const u64 spu_phys = l3_domains[spu_domain_idx] & preferred_phys;
+				// Find a companion L3 domain for PPU + RSX
+				const usz other_idx = (spu_domain_idx == 0) ? 1 : 0;
+				u64 other_phys = l3_domains[other_idx] & preferred_phys;
+
+				// Avoid logical CPU 0 (OS interrupts/DPCs) when the companion CCD has enough physical cores
+				if (std::popcount(other_phys) >= 4 && (other_phys & 1ull))
+				{
+					other_phys &= ~1ull;
+				}
+
+				const u32 other_count = static_cast<u32>(std::popcount(other_phys));
+				if (other_count >= 2)
+				{
+					u64 pool = other_phys;
+					const u32 rsx_cores = (other_count >= 4) ? 2 : 1;
+					const u64 rsx_m = take_lowest_bits(pool, rsx_cores);
+					const u64 ppu_m = pool ? pool : other_phys;
+
+					g_dynamic_topology.spu_mask = spu_phys;
+					g_dynamic_topology.ppu_mask = ppu_m;
+					g_dynamic_topology.rsx_mask = rsx_m;
+					g_dynamic_topology.valid = true;
+					return;
+				}
+			}
+		}
+
+		// Single-L3 / Monolithic topology (e.g., 5800X3D, 7800X3D, Intel P-core clusters):
+		// Keep all Cell/RSX threads on physical P-cores (no SMT contention) inside the unified L3 cache.
+		if (std::popcount(preferred_phys) >= 8)
+		{
+			g_dynamic_topology.spu_mask = preferred_phys;
+			g_dynamic_topology.ppu_mask = preferred_phys;
+			g_dynamic_topology.rsx_mask = preferred_phys;
+			g_dynamic_topology.valid = true;
+		}
+	}
+}
+
 void thread_ctrl::detect_cpu_layout()
 {
 	if (!g_native_core_layout.compare_and_swap_test(native_core_arrangement::undefined, native_core_arrangement::generic))
 		return;
+
+	// Probe OS L3-cache & physical-core topology dynamically for all architectures
+	build_dynamic_topology_masks(process_affinity_mask);
 
 	const auto system_id = utils::get_cpu_brand();
 	if (system_id.find("Ryzen") != umax)
@@ -3657,6 +3884,23 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 	if (const auto thread_count = utils::get_thread_count())
 	{
 		const u64 all_cores_mask = process_affinity_mask;
+
+		// Prefer dynamically discovered L3-cache / physical-core (non-SMT, P-core) topology when available
+		if (g_dynamic_topology.valid && g_cfg.core.thread_scheduler != thread_scheduler_mode::old)
+		{
+			switch (group)
+			{
+			default:
+			case thread_class::general:
+				return all_cores_mask;
+			case thread_class::rsx:
+				return g_dynamic_topology.rsx_mask;
+			case thread_class::ppu:
+				return g_dynamic_topology.ppu_mask;
+			case thread_class::spu:
+				return g_dynamic_topology.spu_mask;
+			}
+		}
 
 		switch (g_native_core_layout)
 		{
@@ -3778,19 +4022,20 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 				}
 				break;
 			}
-			case 0x19: // Zen3
+			case 0x19: // Zen3 / Zen4
+			case 0x1a: // Zen5
 			{
-				// Single-CCX architecture, just disable SMT if wide enough
-				// CCX now holds upto 16 threads
-				// Lack of hw availability makes testing difficult
+				// Unified 6/8-core CCX per CCD architecture: map 6 SPUs 1:1 to physical cores (no SMT) on a single CCD
 				switch (thread_count)
 				{
 				case 24:
-					// 5900X, Use same scheduler as 3900X
-					// Unverified on windows, may be worse than just disabling SMT and scheduler
-					ppu_mask = 0b111111000000000000000000;
-					spu_mask = 0b000000111111000000000000;
-					rsx_mask = 0b000000000000111111000000;
+					// 5900X / 7900X / 9900X (2 CCDs x 6 cores / 12 threads):
+					// CCD1 physical cores (even bits 12..22) -> 6 SPUs sharing unified 32MB L3 without SMT contention
+					// CCD0 upper physical cores (6, 8, 10)   -> PPU
+					// CCD0 lower physical cores (2, 4)       -> RSX (avoiding core 0 OS interrupts)
+					spu_mask = 0b010101010101000000000000;
+					ppu_mask = 0b000000000000010101000000;
+					rsx_mask = 0b000000000000000000010100;
 					break;
 				case 16:
 					// 5800X

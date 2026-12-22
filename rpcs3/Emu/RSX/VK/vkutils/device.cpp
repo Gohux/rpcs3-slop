@@ -38,6 +38,8 @@ namespace vk
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_info{};
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
 		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_info{};
+		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state_info{};
+		VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT graphics_pipeline_library_info{};
 
 		// Core features
 		shader_support_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -102,6 +104,21 @@ namespace vk
 			features2.pNext             = &provoking_vertex_info;
 		}
 
+		if (device_extensions.is_supported(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))
+		{
+			extended_dynamic_state_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+			extended_dynamic_state_info.pNext = features2.pNext;
+			features2.pNext                   = &extended_dynamic_state_info;
+		}
+
+		if (device_extensions.is_supported(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+			device_extensions.is_supported(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME))
+		{
+			graphics_pipeline_library_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+			graphics_pipeline_library_info.pNext = features2.pNext;
+			features2.pNext                      = &graphics_pipeline_library_info;
+		}
+
 		vkGetPhysicalDeviceFeatures2(dev, &features2);
 
 		shader_types_support.allow_float64 = !!features2.features.shaderFloat64;
@@ -120,6 +137,8 @@ namespace vk
 		optional_features_support.extended_device_fault = !!device_fault_info.deviceFault;
 		optional_features_support.provoking_vertex_last = !!provoking_vertex_info.provokingVertexLast;
 		optional_features_support.shader_draw_parameters = !!shader_draw_parameters_info.shaderDrawParameters;
+		optional_features_support.extended_dynamic_state = !!extended_dynamic_state_info.extendedDynamicState;
+		optional_features_support.graphics_pipeline_library = !!graphics_pipeline_library_info.graphicsPipelineLibrary;
 
 		features = features2.features;
 
@@ -624,6 +643,17 @@ namespace vk
 		{
 			requested_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
 		}
+
+		if (pgpu->optional_features_support.extended_dynamic_state)
+		{
+			requested_extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+		}
+
+		if (pgpu->optional_features_support.graphics_pipeline_library)
+		{
+			requested_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+			requested_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+		}
 		
 #ifdef __APPLE__
 		if (pgpu->optional_features_support.portability)
@@ -884,6 +914,24 @@ namespace vk
 			provoking_vertex_info.pNext = const_cast<void*>(device.pNext);
 			provoking_vertex_info.provokingVertexLast = VK_TRUE;
 			device.pNext = &provoking_vertex_info;
+		}
+
+		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state_info{};
+		if (pgpu->optional_features_support.extended_dynamic_state)
+		{
+			extended_dynamic_state_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+			extended_dynamic_state_info.pNext = const_cast<void*>(device.pNext);
+			extended_dynamic_state_info.extendedDynamicState = VK_TRUE;
+			device.pNext = &extended_dynamic_state_info;
+		}
+
+		VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT graphics_pipeline_library_info{};
+		if (pgpu->optional_features_support.graphics_pipeline_library)
+		{
+			graphics_pipeline_library_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+			graphics_pipeline_library_info.pNext = const_cast<void*>(device.pNext);
+			graphics_pipeline_library_info.graphicsPipelineLibrary = VK_TRUE;
+			device.pNext = &graphics_pipeline_library_info;
 		}
 
 		if (auto error = vkCreateDevice(*pgpu, &device, nullptr, &dev))

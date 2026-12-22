@@ -624,11 +624,23 @@ namespace vm
 		return nullptr;
 	}
 
+	// Bounded exponential backoff with lightweight jitter (Anderson 1990 / Mellor-Crummey & Scott 1991):
+	// Reduces MESI cache-line invalidation storms across L3/Infinity-Fabric under multi-SPU contention
+	// while lowering uncontended/low-contention acquisition latency compared to fixed 500-cycle waits.
+	static inline void reservation_backoff(u64 iter, u64 seed)
+	{
+		const u64 shift = std::min<u64>(iter, 5); // 64 .. 2048 cycles
+		const u64 base = 64ull << shift;
+		const u64 jitter = ((seed ^ (iter * 2654435761ull)) & 0x3full);
+		busy_wait(base + jitter);
+	}
+
 	u64 reservation_lock_internal(u32 addr, atomic_t<u64>& res)
 	{
 		for (u64 i = 0;; i++)
 		{
-			if (u64 rtime = res; !(rtime & 127) && reservation_try_lock(res, rtime)) [[likely]]
+			// TTAS (Test-and-Test-and-Set): observe in Shared cache state before attempting CAS
+			if (const u64 rtime = res.observe(); !(rtime & 127) && reservation_try_lock(res, rtime)) [[likely]]
 			{
 				return rtime;
 			}
@@ -637,9 +649,9 @@ namespace vm
 			{
 				cpu->check_state();
 			}
-			else if (i < 15)
+			else if (i < 16)
 			{
-				busy_wait(500);
+				reservation_backoff(i, addr);
 			}
 			else
 			{
@@ -658,29 +670,33 @@ namespace vm
 	{
 		for (u64 i = 0;; i++)
 		{
-			auto [_oldd, _ok] = res.fetch_op([&](u64& r)
+			// TTAS pre-check: avoid atomic RMW cache-line bouncing while an exclusive writer holds rsrv_unique_lock
+			if (!(res.observe() & rsrv_unique_lock))
 			{
-				if (r & rsrv_unique_lock)
+				auto [_oldd, _ok] = res.fetch_op([&](u64& r)
 				{
-					return false;
+					if (r & rsrv_unique_lock)
+					{
+						return false;
+					}
+
+					r += 1;
+					return true;
+				});
+
+				if (_ok) [[likely]]
+				{
+					return;
 				}
-
-				r += 1;
-				return true;
-			});
-
-			if (_ok) [[likely]]
-			{
-				return;
 			}
 
 			if (auto cpu = get_current_cpu_thread(); cpu && cpu->state)
 			{
 				cpu->check_state();
 			}
-			else if (i < 15)
+			else if (i < 16)
 			{
-				busy_wait(500);
+				reservation_backoff(i, reinterpret_cast<uptr>(&res) >> 6);
 			}
 			else
 			{

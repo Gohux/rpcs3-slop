@@ -13,6 +13,9 @@
 
 namespace vk
 {
+	VkFrontFace get_front_face(rsx::front_face ffv);
+	VkCullModeFlags get_cull_face(rsx::cull_face cfv);
+
 	VkImageViewType get_view_type(rsx::texture_dimension_extended type)
 	{
 		switch (type)
@@ -202,6 +205,15 @@ void VKGSRender::update_draw_state()
 			vkCmdSetStencilCompareMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, depth_stencil.back.func_mask);
 			vkCmdSetStencilReference(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, depth_stencil.back.func_ref);
 		}
+	}
+
+	if (m_device->get_extended_dynamic_state_support()) [[likely]]
+	{
+		_vkCmdSetCullModeEXT(*m_current_command_buffer, raster.cull_face_enabled ? vk::get_cull_face(raster.cull_face_mode) : VK_CULL_MODE_NONE);
+		_vkCmdSetFrontFaceEXT(*m_current_command_buffer, vk::get_front_face(raster.front_face_mode));
+		_vkCmdSetDepthTestEnableEXT(*m_current_command_buffer, depth_stencil.depth_test_enabled ? VK_TRUE : VK_FALSE);
+		_vkCmdSetDepthWriteEnableEXT(*m_current_command_buffer, (depth_stencil.depth_test_enabled && depth_stencil.depth_write_enabled) ? VK_TRUE : VK_FALSE);
+		_vkCmdSetDepthCompareOpEXT(*m_current_command_buffer, depth_stencil.depth_test_enabled ? vk::get_compare_func(depth_stencil.depth_func) : VK_COMPARE_OP_ALWAYS);
 	}
 
 	// The remaining dynamic state should only be set once and we have signals to enable/disable mid-renderpass
