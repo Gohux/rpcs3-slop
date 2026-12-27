@@ -624,9 +624,9 @@ namespace vm
 		return nullptr;
 	}
 
-	// Bounded exponential backoff with lightweight jitter (Anderson 1990 / Mellor-Crummey & Scott 1991):
-	// Reduces MESI cache-line invalidation storms across L3/Infinity-Fabric under multi-SPU contention
-	// while lowering uncontended/low-contention acquisition latency compared to fixed 500-cycle waits.
+	// Bounded exponential backoff with jitter (see T. E. Anderson, IEEE TPDS 1(1), 1990).
+	// Short first waits lower the latency under light contention, long later waits reduce cache line traffic under
+	// heavy contention. Total spin time before yielding is higher than with fixed 500-cycle waits (~25k vs 7.5k cycles).
 	static inline void reservation_backoff(u64 iter, u64 seed)
 	{
 		const u64 shift = std::min<u64>(iter, 5); // 64 .. 2048 cycles
@@ -639,7 +639,6 @@ namespace vm
 	{
 		for (u64 i = 0;; i++)
 		{
-			// TTAS (Test-and-Test-and-Set): observe in Shared cache state before attempting CAS
 			if (const u64 rtime = res.observe(); !(rtime & 127) && reservation_try_lock(res, rtime)) [[likely]]
 			{
 				return rtime;

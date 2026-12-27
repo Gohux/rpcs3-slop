@@ -3603,8 +3603,6 @@ namespace
 		u64 rsx_mask = 0;
 	};
 
-	dynamic_topology_masks g_dynamic_topology{};
-
 	// Extract up to 'count' lowest set bits from 'mask'
 	u64 take_lowest_bits(u64& mask, u32 count)
 	{
@@ -3653,8 +3651,9 @@ namespace
 #endif
 
 	// Dynamically discover L3 cache domains (CCX/CCD) and physical (non-SMT, P-core) masks
-	void build_dynamic_topology_masks(u64 all_cores_mask)
+	dynamic_topology_masks build_dynamic_topology_masks(u64 all_cores_mask)
 	{
+		dynamic_topology_masks result{};
 		std::vector<u64> l3_domains;
 		u64 physical_cores_mask = 0;
 		u64 p_core_mask = 0;
@@ -3754,7 +3753,7 @@ namespace
 		const u64 preferred_phys = p_core_mask ? p_core_mask : physical_cores_mask;
 		if (!preferred_phys)
 		{
-			return;
+			return result;
 		}
 
 		// Multi-CCD / Multi-L3 topology (e.g., Ryzen 9 5900X: 2x 6-core CCDs; 7950X/9950X: 2x 8-core CCDs)
@@ -3794,11 +3793,11 @@ namespace
 					const u64 rsx_m = take_lowest_bits(pool, rsx_cores);
 					const u64 ppu_m = pool ? pool : other_phys;
 
-					g_dynamic_topology.spu_mask = spu_phys;
-					g_dynamic_topology.ppu_mask = ppu_m;
-					g_dynamic_topology.rsx_mask = rsx_m;
-					g_dynamic_topology.valid = true;
-					return;
+					result.spu_mask = spu_phys;
+					result.ppu_mask = ppu_m;
+					result.rsx_mask = rsx_m;
+					result.valid = true;
+					return result;
 				}
 			}
 		}
@@ -3807,11 +3806,13 @@ namespace
 		// Keep all Cell/RSX threads on physical P-cores (no SMT contention) inside the unified L3 cache.
 		if (std::popcount(preferred_phys) >= 8)
 		{
-			g_dynamic_topology.spu_mask = preferred_phys;
-			g_dynamic_topology.ppu_mask = preferred_phys;
-			g_dynamic_topology.rsx_mask = preferred_phys;
-			g_dynamic_topology.valid = true;
+			result.spu_mask = preferred_phys;
+			result.ppu_mask = preferred_phys;
+			result.rsx_mask = preferred_phys;
+			result.valid = true;
 		}
+
+		return result;
 	}
 }
 
@@ -3819,9 +3820,6 @@ void thread_ctrl::detect_cpu_layout()
 {
 	if (!g_native_core_layout.compare_and_swap_test(native_core_arrangement::undefined, native_core_arrangement::generic))
 		return;
-
-	// Probe OS L3-cache & physical-core topology dynamically for all architectures
-	build_dynamic_topology_masks(process_affinity_mask);
 
 	const auto system_id = utils::get_cpu_brand();
 	if (system_id.find("Ryzen") != umax)
@@ -3886,7 +3884,10 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 		const u64 all_cores_mask = process_affinity_mask;
 
 		// Prefer dynamically discovered L3-cache / physical-core (non-SMT, P-core) topology when available
-		if (g_dynamic_topology.valid && g_cfg.core.thread_scheduler != thread_scheduler_mode::old)
+		// Initialised exactly once: other threads wait here instead of observing a partially filled result
+		static const dynamic_topology_masks s_topology = build_dynamic_topology_masks(process_affinity_mask);
+
+		if (s_topology.valid && g_cfg.core.thread_scheduler != thread_scheduler_mode::old)
 		{
 			switch (group)
 			{
@@ -3894,11 +3895,11 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 			case thread_class::general:
 				return all_cores_mask;
 			case thread_class::rsx:
-				return g_dynamic_topology.rsx_mask;
+				return s_topology.rsx_mask;
 			case thread_class::ppu:
-				return g_dynamic_topology.ppu_mask;
+				return s_topology.ppu_mask;
 			case thread_class::spu:
-				return g_dynamic_topology.spu_mask;
+				return s_topology.spu_mask;
 			}
 		}
 
