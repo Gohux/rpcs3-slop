@@ -3401,9 +3401,9 @@ void PPUTranslator::MFSPR(ppu_opcode_t op)
 	{
 	case 0x001: // MFXER
 		result = ZExt(RegLoad(m_cnt), GetType<u64>());
-		result = m_ir->CreateOr(result, m_ir->CreateShl(ZExt(RegLoad(m_so), GetType<u64>()), 29));
+		result = m_ir->CreateOr(result, m_ir->CreateShl(ZExt(RegLoad(m_so), GetType<u64>()), 31));
 		result = m_ir->CreateOr(result, m_ir->CreateShl(ZExt(RegLoad(m_ov), GetType<u64>()), 30));
-		result = m_ir->CreateOr(result, m_ir->CreateShl(ZExt(RegLoad(m_ca), GetType<u64>()), 31));
+		result = m_ir->CreateOr(result, m_ir->CreateShl(ZExt(RegLoad(m_ca), GetType<u64>()), 29));
 		break;
 	case 0x008: // MFLR
 		result = RegLoad(m_lr);
@@ -3544,9 +3544,9 @@ void PPUTranslator::MTSPR(ppu_opcode_t op)
 	switch (const u32 n = (op.spr >> 5) | ((op.spr & 0x1f) << 5))
 	{
 	case 0x001: // MTXER
-		RegStore(Trunc(m_ir->CreateLShr(value, 31), GetType<bool>()), m_ca);
+		RegStore(Trunc(m_ir->CreateLShr(value, 31), GetType<bool>()), m_so);
 		RegStore(Trunc(m_ir->CreateLShr(value, 30), GetType<bool>()), m_ov);
-		RegStore(Trunc(m_ir->CreateLShr(value, 29), GetType<bool>()), m_so);
+		RegStore(Trunc(m_ir->CreateLShr(value, 29), GetType<bool>()), m_ca);
 		RegStore(Trunc(value, GetType<u8>()), m_cnt);
 		break;
 	case 0x008: // MTLR
