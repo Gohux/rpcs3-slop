@@ -272,6 +272,19 @@ void ppu_interrupt_thread_entry(ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, struc
 							{
 								ctrl.stat |= SPU_INT2_STAT_MAILBOX_INT;
 							}
+							else if (ctrl.stat & SPU_INT2_STAT_MAILBOX_INT)
+							{
+								// The SPU pushes the value first and raises the status bit afterwards, these are not a single atomic operation.
+								// If the value was already seen by the check above and consumed by the handler in between, the status bit
+								// belongs to a message which has been handled. Running the handler again would make it read a stale value.
+								ctrl.stat &= ~SPU_INT2_STAT_MAILBOX_INT;
+
+								// Recheck for a value pushed while the bit was still set (its notification may have been omitted)
+								if (spu.ch_out_intr_mbox.get_count() && ctrl.mask & SPU_INT2_STAT_MAILBOX_INT)
+								{
+									ctrl.stat |= SPU_INT2_STAT_MAILBOX_INT;
+								}
+							}
 
 							if (ctrl.mask & ctrl.stat)
 							{
@@ -284,7 +297,9 @@ void ppu_interrupt_thread_entry(ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, struc
 			}
 		});
 
-		if (serv)
+		// A stopped thread cannot execute the handler, so the interrupt would stay pending and be queued again endlessly
+		// (e.g. sys_raw_spu_destroy joining this thread while the stop interrupt of the SPU is still pending)
+		if (serv && !::is_stopped(+ppu.state))
 		{
 			// Queue interrupt, after the interrupt has finished the PPU returns to this loop
 			serv->exec();
