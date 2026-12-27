@@ -33,6 +33,8 @@ struct cfg_root : cfg::node
 		cfg::_bool mfc_debug{ this, "MFC Debug" };
 		cfg::_int<0, 6> preferred_spu_threads{ this, "Preferred SPU Threads", 0, true }; // Number of hardware threads dedicated to heavy simultaneous spu tasks
 		cfg::_int<0, 16> spu_delay_penalty{ this, "SPU delay penalty", 3 }; // Number of milliseconds to block a thread if a virtual 'core' isn't free
+		cfg::_bool spu_branch_hints{ this, "SPU Branch Hints", false }; // Experimental: translate HBRA/HBRR into host code layout hints
+		cfg::_bool spu_accurate_double{ this, "SPU Accurate Double Precision", false }; // Experimental: round doubles to nearest and keep denormal results (LLVM only, slower)
 		cfg::_bool spu_loop_detection{ this, "SPU loop detection", false }; // Try to detect wait loops and trigger thread yield
 		cfg::_int<1, 6> max_spurs_threads{ this, "Max SPURS Threads", 6, true }; // HACK. If less then 6, max number of running SPURS threads in each thread group.
 		cfg::_enum<spu_block_size_type> spu_block_size{ this, "SPU Block Size", spu_block_size_type::safe };
@@ -199,6 +201,7 @@ struct cfg_root : cfg::node
 			cfg::_enum<vk_gpu_scheduler_mode> asynchronous_scheduler{ this, "Asynchronous Queue Scheduler", vk_gpu_scheduler_mode::safe };
 			cfg::uint<256, 65536> vram_allocation_limit{ this, "VRAM allocation limit (MB)", 65536, false };
 			cfg::_bool use_rebar_upload_heap{ this, "Use Re-BAR for GPU uploads", false, false };
+			cfg::_bool extended_dynamic_state{ this, "Extended Dynamic State", false, false }; // Experimental: reduces the number of pipeline variants
 
 		} vk{ this };
 

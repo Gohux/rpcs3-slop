@@ -160,8 +160,9 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	llvm::MDNode* m_md_spu_memory_domain{};
 	llvm::MDNode* m_md_spu_context_domain{};
 
-	// Cell SPU software-directed branch hints (HBRA/HBRR: branch_pc -> hinted_target_pc)
-	// Based on IBM Cell BE Architecture v1.02 / Gschwind et al., IEEE Micro 2006
+	// Experimental: static SPU branch hints (HBRA/HBRR: branch_pc -> hinted_target_pc)
+	// On the SPU a hint only steers instruction prefetch and never changes the result of a branch.
+	// It is translated to LLVM branch weights, which affect block layout and if-conversion on the host.
 	std::unordered_map<u32, u32> m_branch_hints;
 
 	llvm::MDNode* get_branch_weight_hint(u32 branch_pc, u32 taken_target) const
@@ -7988,52 +7989,27 @@ public:
 			// Adjusted shuffle mask
 			v128 smask = ~mask & v128::from8p(op.ra == op.rb ? 0xf : 0x1f);
 
-			// Blend mask for encoded constants & single-source detection (avoids 2-source shuffle overhead on AVX2/NEON)
+			// Blend mask for encoded constants
 			v128 bmask{};
-			bool uses_a = false;
-			bool uses_b = false;
 
 			for (u32 i = 0; i < 16; i++)
 			{
 				if (mask._bytes[i] >= 0xe0)
-				{
 					bmask._bytes[i] = 0x80;
-				}
 				else if (mask._bytes[i] >= 0xc0)
-				{
 					bmask._bytes[i] = 0xff;
-				}
-				else if (mask._bytes[i] < 0x80)
-				{
-					if ((mask._bytes[i] & 0x10) == 0)
-						uses_a = true;
-					else
-						uses_b = true;
-				}
 			}
 
 			const auto a = get_vr<u8[16]>(op.ra);
 			const auto b = get_vr<u8[16]>(op.rb);
+			const auto c = make_const_vector(smask, get_type<u8[16]>());
 			const auto d = make_const_vector(bmask, get_type<u8[16]>());
 
 			llvm::Value* r = d;
 
 			if ((~mask._u64[0] | ~mask._u64[1]) & 0x8080808080808080) [[likely]]
 			{
-				const bool single_source = (op.ra == op.rb) || (uses_a != uses_b);
-				if (single_source)
-				{
-					// Single-source constant shuffle: lowers to 1x VPSHUFB on AVX2 / 1x TBL on ARM64
-					const v128 smask_single = smask & v128::from8p(0xf);
-					llvm::Value* src = (uses_a && !uses_b) ? a.value : b.value;
-					const auto c_single = make_const_vector(smask_single, get_type<u8[16]>());
-					r = m_ir->CreateShuffleVector(src, llvm::PoisonValue::get(src->getType()), m_ir->CreateZExt(c_single, get_type<u32[16]>()));
-				}
-				else
-				{
-					const auto c = make_const_vector(smask, get_type<u8[16]>());
-					r = m_ir->CreateShuffleVector(b.value, a.value, m_ir->CreateZExt(c, get_type<u32[16]>()));
-				}
+				r = m_ir->CreateShuffleVector(b.value, op.ra == op.rb ? b.value : a.value, m_ir->CreateZExt(c, get_type<u32[16]>()));
 
 				if ((mask._u64[0] | mask._u64[1]) & 0x8080808080808080)
 				{
@@ -8357,24 +8333,138 @@ public:
 		return UNK(op);
 	}
 
+	// Check whether double-precision instructions must use the SPU rounding mode and denormal handling
+	bool use_accurate_double() const
+	{
+		if (!g_cfg.core.spu_accurate_double)
+		{
+			return false;
+		}
+
+#ifdef ARCH_X64
+		if (m_use_avx && m_use_fma)
+		{
+			return true;
+		}
+#endif
+
+		static atomic_t<bool> s_warned = false;
+
+		if (!s_warned.exchange(true))
+		{
+			spu_log.warning("SPU Accurate Double Precision requires an x86-64 CPU with AVX and FMA, ignoring it.");
+		}
+
+		return false;
+	}
+
+	// Execute one FP instruction under its own MXCSR, then restore the value set in spu_thread::cpu_task
+	// It must be a single asm block: LLVM doesn't model MXCSR and can move FP instructions across separate writes
+	llvm::Value* mxcsr_asm(u32 mxcsr, std::string_view insn, llvm::Type* type, llvm::ArrayRef<llvm::Value*> args)
+	{
+		const auto get_const = [&](u32 value)
+		{
+			const std::string name = fmt::format("spu_mxcsr_%x", value);
+
+			if (const auto found = m_module->getNamedGlobal(name))
+			{
+				return found;
+			}
+
+			return new llvm::GlobalVariable(*m_module, get_type<u32>(), true, llvm::GlobalValue::InternalLinkage, m_ir->getInt32(value), name);
+		};
+
+		// The first operand of FMA (213 form) is also the destination
+		std::string constraints = args.size() == 3 ? "=x,0" : "=x,x";
+
+		for (usz i = 1; i < args.size(); i++)
+		{
+			constraints += ",x";
+		}
+
+		constraints += ",*m,*m,~{dirflag},~{fpsr},~{flags}";
+
+		const u32 count = ::size32(args);
+		const std::string code = fmt::format("vldmxcsr $%u\n\t%s\n\tvldmxcsr $%u", count + 1, insn, count + 2);
+
+		std::vector<llvm::Value*> values(args.begin(), args.end());
+		values.push_back(get_const(mxcsr));
+		values.push_back(get_const(0xffc0)); // Round to zero, FTZ, DAZ, exceptions masked
+
+		std::vector<llvm::Type*> types;
+
+		for (llvm::Value* v : values)
+		{
+			types.push_back(v->getType());
+		}
+
+		const auto result = m_ir->CreateCall(llvm::InlineAsm::get(llvm::FunctionType::get(type, types, false), code, constraints, false), values);
+		const auto elem_attr = llvm::Attribute::get(m_context, llvm::Attribute::ElementType, get_type<u32>());
+		result->addParamAttr(count, elem_attr);
+		result->addParamAttr(count + 1, elem_attr);
+		result->setDoesNotAccessMemory(); // Only reads constants
+		result->setDoesNotThrow();
+		return result;
+	}
+
+	// SPU double-precision instructions only generate the default NaN
+	value_t<f64[2]> canonicalize_double_nan(value_t<f64[2]> r)
+	{
+		return eval(select(fcmp_uno(r != r), bitcast<f64[2]>(splat<u64[2]>(0x7ff8000000000000)), r));
+	}
+
+	value_t<f64[2]> accurate_double(std::string_view insn, llvm::ArrayRef<llvm::Value*> args, bool negate = false)
+	{
+		// Round to nearest, DAZ, no FTZ
+		const auto r = value<f64[2]>(mxcsr_asm(0x1fc0, insn, get_type<f64[2]>(), args));
+		return canonicalize_double_nan(negate ? eval(-r) : r);
+	}
+
 	void DFA(spu_opcode_t op)
 	{
+		if (use_accurate_double())
+		{
+			const auto [a, b] = get_vrs<f64[2]>(op.ra, op.rb);
+			set_vr(op.rt, accurate_double("vaddpd $2, $1, $0", {a.value, b.value}));
+			return;
+		}
+
 		set_vr(op.rt, get_vr<f64[2]>(op.ra) + get_vr<f64[2]>(op.rb));
 	}
 
 	void DFS(spu_opcode_t op)
 	{
+		if (use_accurate_double())
+		{
+			const auto [a, b] = get_vrs<f64[2]>(op.ra, op.rb);
+			set_vr(op.rt, accurate_double("vsubpd $2, $1, $0", {a.value, b.value}));
+			return;
+		}
+
 		set_vr(op.rt, get_vr<f64[2]>(op.ra) - get_vr<f64[2]>(op.rb));
 	}
 
 	void DFM(spu_opcode_t op)
 	{
+		if (use_accurate_double())
+		{
+			const auto [a, b] = get_vrs<f64[2]>(op.ra, op.rb);
+			set_vr(op.rt, accurate_double("vmulpd $2, $1, $0", {a.value, b.value}));
+			return;
+		}
+
 		set_vr(op.rt, get_vr<f64[2]>(op.ra) * get_vr<f64[2]>(op.rb));
 	}
 
 	void DFMA(spu_opcode_t op)
 	{
 		const auto [a, b, c] = get_vrs<f64[2]>(op.ra, op.rb, op.rt);
+
+		if (use_accurate_double())
+		{
+			set_vr(op.rt, accurate_double("vfmadd213pd $3, $2, $0", {a.value, b.value, c.value}));
+			return;
+		}
 
 		if (g_cfg.core.use_accurate_dfma)
 			set_vr(op.rt, fmuladd(a, b, c, true));
@@ -8386,6 +8476,12 @@ public:
 	{
 		const auto [a, b, c] = get_vrs<f64[2]>(op.ra, op.rb, op.rt);
 
+		if (use_accurate_double())
+		{
+			set_vr(op.rt, accurate_double("vfmsub213pd $3, $2, $0", {a.value, b.value, c.value}));
+			return;
+		}
+
 		if (g_cfg.core.use_accurate_dfma)
 			set_vr(op.rt, fmuladd(a, b, -c, true));
 		else
@@ -8396,6 +8492,12 @@ public:
 	{
 		const auto [a, b, c] = get_vrs<f64[2]>(op.ra, op.rb, op.rt);
 
+		if (use_accurate_double())
+		{
+			set_vr(op.rt, accurate_double("vfmsub213pd $3, $2, $0", {a.value, b.value, c.value}, true));
+			return;
+		}
+
 		if (g_cfg.core.use_accurate_dfma)
 			set_vr(op.rt, fmuladd(-a, b, c, true));
 		else
@@ -8405,6 +8507,12 @@ public:
 	void DFNMA(spu_opcode_t op)
 	{
 		const auto [a, b, c] = get_vrs<f64[2]>(op.ra, op.rb, op.rt);
+
+		if (use_accurate_double())
+		{
+			set_vr(op.rt, accurate_double("vfmadd213pd $3, $2, $0", {a.value, b.value, c.value}, true));
+			return;
+		}
 
 		if (g_cfg.core.use_accurate_dfma)
 			set_vr(op.rt, -fmuladd(a, b, c, true));
@@ -8877,7 +8985,14 @@ public:
 		{
 			const auto a = value<f32[4]>(ci->getOperand(0));
 
-			return fpcast<f64[2]>(zshuffle(a, 1, 3));
+			const auto r = eval(fpcast<f64[2]>(zshuffle(a, 1, 3)));
+
+			if (use_accurate_double())
+			{
+				return canonicalize_double_nan(r);
+			}
+
+			return r;
 		});
 
 		set_vr(op.rt, fesd(get_vr<f32[4]>(op.ra)));
@@ -8908,7 +9023,15 @@ public:
 		{
 			const auto a = value<f64[2]>(ci->getOperand(0));
 
-			return zshuffle(fpcast<f32[2]>(a), 2, 0, 3, 1);
+			if (use_accurate_double())
+			{
+				// Round to nearest, FTZ, DAZ (vcvtpd2ps clears the upper half)
+				const auto r = value<f32[4]>(mxcsr_asm(0x9fc0, "vcvtpd2ps $1, $0", get_type<f32[4]>(), {a.value}));
+				const auto n = select(fcmp_uno(r != r), bitcast<f32[4]>(splat<u32[4]>(0x7fc00000)), r);
+				return eval(zshuffle(n, 2, 0, 3, 1));
+			}
+
+			return eval(zshuffle(fpcast<f32[2]>(a), 2, 0, 3, 1));
 		});
 
 		set_vr(op.rt, frds(get_vr<f64[2]>(op.ra)));
@@ -10113,6 +10236,11 @@ public:
 
 	void HBRA(spu_opcode_t op) //
 	{
+		if (!g_cfg.core.spu_branch_hints)
+		{
+			return;
+		}
+
 		// Record Cell SPU static branch hint: branch at (m_pos + ro*4) predicted to jump to absolute target (i16*4)
 		const u32 branch_pc = spu_branch_target(m_pos, (op.r0h << 7) | op.rt);
 		const u32 target_pc = spu_branch_target(0, op.i16);
@@ -10121,6 +10249,11 @@ public:
 
 	void HBRR(spu_opcode_t op) //
 	{
+		if (!g_cfg.core.spu_branch_hints)
+		{
+			return;
+		}
+
 		// Record Cell SPU static branch hint: branch at (m_pos + ro*4) predicted to jump to relative target (m_pos + i16*4)
 		const u32 branch_pc = spu_branch_target(m_pos, (op.r0h << 7) | op.rt);
 		const u32 target_pc = spu_branch_target(m_pos, op.i16);
